@@ -1,0 +1,398 @@
+#!/usr/bin/env python3
+"""
+Hermes Session Manager — browse, trim, and save Hermes session chats.
+Serves a web UI at http://localhost:3015
+"""
+
+import json
+import os
+import sqlite3
+import re
+import time
+import hashlib
+from pathlib import Path
+from http.server import HTTPServer, BaseHTTPRequestHandler
+from urllib.parse import urlparse, parse_qs
+
+SESSION_DIR = Path(os.path.expanduser("~/.hermes/sessions"))
+PORT = 3015
+THIS_DIR = Path(__file__).parent.resolve()
+
+def _generate_session_id():
+    """Generate timestamp + random hex suffix like hermes does."""
+    ts = time.strftime("%Y%m%d_%H%M%S")
+    h = hashlib.md5(f"{ts}{os.urandom(4).hex()}".encode()).hexdigest()[:6]
+    return f"session_{ts}_{h}"
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass  # quiet
+
+    def _send_json(self, data, code=200):
+        body = json.dumps(data).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_static(self, path, ct="text/html"):
+        try:
+            content = (THIS_DIR / path).read_bytes()
+        except FileNotFoundError:
+            self.send_response(404)
+            self.end_headers()
+            self.wfile.write(b"Not found")
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", ct)
+        self.send_header("Content-Length", str(len(content)))
+        self.end_headers()
+        self.wfile.write(content)
+
+    def do_GET(self):
+        parsed = urlparse(self.path)
+        route = parsed.path
+        qs = parse_qs(parsed.query)
+
+        if route == "/" or route == "/index.html":
+            self._send_static("index.html")
+        elif route == "/style.css":
+            self._send_static("style.css", "text/css")
+        elif route == "/app.js":
+            self._send_static("app.js", "application/javascript")
+        elif route == "/api/sessions":
+            self._serve_sessions()
+        elif route == "/api/session":
+            self._serve_session(qs)
+        elif route == "/api/session/meta":
+            self._serve_session_meta(qs)
+        elif route == "/api/search":
+            self._serve_search(qs)
+        else:
+            self.send_response(404)
+            self.end_headers()
+            self.wfile.write(b"Not found")
+
+    def do_POST(self):
+        parsed = urlparse(self.path)
+        route = parsed.path
+
+        content_len = int(self.headers.get("Content-Length", 0))
+        raw = self.rfile.read(content_len) if content_len else b"{}"
+        body = json.loads(raw.decode("utf-8"))
+
+        if route == "/api/save":
+            self._serve_save(body)
+        elif route == "/api/delete":
+            self._serve_delete(body)
+        else:
+            self.send_response(404)
+            self.end_headers()
+            self.wfile.write(b"Not found")
+
+    def _list_sessions(self):
+        """Return sorted list of session files (newest first)."""
+        files = sorted(
+            SESSION_DIR.glob("session_*.json"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        return files
+
+    def _serve_sessions(self):
+        sessions = []
+        for f in self._list_sessions():
+            try:
+                data = json.loads(f.read_text())
+                # Extract first user message as preview
+                preview = ""
+                messages = data.get("messages", [])
+                for m in messages:
+                    if m.get("role") == "user":
+                        content = str(m.get("content", ""))
+                        # Take first sentence or first 120 chars
+                        first_sentence = content.split(".")[0].strip()
+                        if first_sentence:
+                            preview = first_sentence[:120]
+                        else:
+                            preview = content[:120]
+                        break
+                sessions.append({
+                    "session_id": f.stem,  # filename is unique (e.g. session_20260519_234047_fd1a94)
+                    "original_session_id": data.get("session_id", "") if data.get("session_id") != f.stem else "",
+                    "session_name": data.get("session_name", ""),
+                    "model": data.get("model", "unknown"),
+                    "platform": data.get("platform", "unknown"),
+                    "session_start": data.get("session_start", ""),
+                    "last_updated": data.get("last_updated", ""),
+                    "message_count": data.get("message_count", len(messages)),
+                    "file_size": f.stat().st_size,
+                    "preview": preview,
+                })
+            except Exception:
+                sessions.append({
+                    "session_id": f.stem,
+                    "model": "?",
+                    "message_count": 0,
+                    "file_size": f.stat().st_size,
+                    "error": True,
+                })
+        self._send_json(sessions)
+
+    def _serve_search(self, qs):
+        """Search messages via FTS5 and return matching session IDs."""
+        query = qs.get("q", [""])[0].strip()
+        if not query or len(query) < 2:
+            self._send_json({"sessions": []})
+            return
+
+        try:
+            db_path = SESSION_DIR.parent / "state.db"
+            if not db_path.exists():
+                self._send_json({"sessions": []})
+                return
+
+            conn = sqlite3.connect(str(db_path))
+
+            # Sanitize for FTS5: strip special chars, wrap phrases
+            sanitized = query.replace(".", " ").replace("/", " ").replace("-", " ")
+            # Remove repeated spaces
+            import re as _re
+            sanitized = _re.sub(r"\s+", " ", sanitized).strip()
+            # Wrap each word with implicit AND
+            terms = sanitized.split()
+            if not terms:
+                conn.close()
+                self._send_json({"sessions": []})
+                return
+            fts_query = " AND ".join(terms)
+
+            rows = conn.execute("""
+                SELECT DISTINCT m.session_id, COUNT(*) as match_count
+                FROM messages_fts fts
+                JOIN messages m ON m.id = fts.rowid
+                WHERE messages_fts MATCH ?
+                GROUP BY m.session_id
+                ORDER BY match_count DESC
+                LIMIT 50
+            """, (fts_query,)).fetchall()
+            conn.close()
+
+            results = [{"session_id": row[0], "matches": row[1]} for row in rows]
+            self._send_json({"sessions": results})
+
+        except Exception as e:
+            # If FTS fails (e.g. bad syntax), fall back to empty
+            self._send_json({"sessions": [], "error": str(e)})
+
+    def _serve_session(self, qs):
+        sid = qs.get("id", [None])[0]
+        if not sid:
+            self._send_json({"error": "missing id"}, 400)
+            return
+
+        # Try direct match first (sid is filename stem like "session_20260519_234047_fd1a94")
+        fpath = SESSION_DIR / f"{sid}.json"
+        if not fpath.exists():
+            # Fuzzy match
+            for f in SESSION_DIR.glob(f"*{sid}*.json"):
+                fpath = f
+                break
+            if not fpath.exists():
+                self._send_json({"error": f"session not found: {sid}"}, 404)
+                return
+
+        try:
+            data = json.loads(fpath.read_text())
+            messages = data.get("messages", [])
+            result = {
+                "session_id": data.get("session_id", sid),
+                "model": data.get("model", ""),
+                "platform": data.get("platform", ""),
+                "session_start": data.get("session_start", ""),
+                "last_updated": data.get("last_updated", ""),
+                "messages": messages,
+            }
+            self._send_json(result)
+        except Exception as e:
+            self._send_json({"error": str(e)}, 500)
+
+    def _serve_session_meta(self, qs):
+        """Lighter endpoint — just metadata, no messages (for initial list load)."""
+        sid = qs.get("id", [None])[0]
+        if not sid:
+            self._send_json({"error": "missing id"}, 400)
+            return
+        fpath = SESSION_DIR / f"{sid}.json"
+        if not fpath.exists():
+            self._send_json({"error": "not found"}, 404)
+            return
+        try:
+            data = json.loads(fpath.read_text())
+            self._send_json({
+                "session_id": data.get("session_id", sid),
+                "model": data.get("model", ""),
+                "session_start": data.get("session_start", ""),
+                "message_count": data.get("message_count", len(data.get("messages", []))),
+            })
+        except Exception as e:
+            self._send_json({"error": str(e)}, 500)
+
+    def _serve_delete(self, body):
+        """Delete a session — JSON file + DB record."""
+        sid = body.get("session_id", "").strip()
+        if not sid:
+            self._send_json({"error": "missing session_id"}, 400)
+            return
+
+        # Delete JSON file
+        fpath = SESSION_DIR / f"{sid}.json"
+        deleted_file = False
+        if fpath.exists():
+            fpath.unlink()
+            deleted_file = True
+
+        # Delete from state.db
+        deleted_db = False
+        try:
+            db_path = SESSION_DIR.parent / "state.db"
+            if db_path.exists():
+                short_id = sid[len("session_"):] if sid.startswith("session_") else sid
+                conn = sqlite3.connect(str(db_path))
+                conn.execute("DELETE FROM sessions WHERE id = ?", (short_id,))
+                conn.execute("DELETE FROM messages WHERE session_id = ?", (short_id,))
+                conn.commit()
+                conn.close()
+                deleted_db = True
+        except Exception as e:
+            print(f"DB delete warning: {e}", flush=True)
+
+        self._send_json({
+            "success": True,
+            "deleted_file": deleted_file,
+            "deleted_db": deleted_db,
+        })
+
+    def _serve_save(self, body):
+        """Save trimmed messages as a new session."""
+        session_name = body.get("name", "").strip()
+        messages = body.get("messages", [])
+        source_sid = body.get("source_session_id", "")
+
+        if not messages:
+            self._send_json({"error": "no messages to save"}, 400)
+            return
+
+        new_id = _generate_session_id()
+        now_iso = time.strftime("%Y-%m-%dT%H:%M:%S.%f")
+        now_epoch = time.time()
+
+        # Short ID for DB (strip "session_" prefix)
+        short_id = new_id[len("session_"):] if new_id.startswith("session_") else new_id
+
+        # Load source session for metadata if available
+        model = "unknown"
+        platform = "cli"
+        system_prompt = ""
+        tools = []
+        parent_short_id = None
+        if source_sid:
+            src = SESSION_DIR / f"{source_sid}.json"
+            if src.exists():
+                try:
+                    src_data = json.loads(src.read_text())
+                    model = src_data.get("model", model)
+                    platform = src_data.get("platform", platform)
+                    system_prompt = src_data.get("system_prompt", "")
+                    tools = src_data.get("tools", [])
+                    # Extract parent short ID
+                    parent_sid = src_data.get("session_id", source_sid)
+                    parent_short_id = parent_sid[len("session_"):] if parent_sid.startswith("session_") else parent_sid
+                except Exception:
+                    pass
+
+        # Generate title: session_name > first user message > fallback
+        title = session_name or ""
+        if not title:
+            for m in messages:
+                if m.get("role") == "user":
+                    content = str(m.get("content", ""))
+                    first_sentence = content.split(".")[0].strip()[:80]
+                    title = first_sentence or content[:80]
+                    break
+        if not title:
+            title = "Trimmed session"
+
+        # Write JSON file
+        session_data = {
+            "session_id": new_id,
+            "model": model,
+            "base_url": "",
+            "platform": platform,
+            "session_start": now_iso,
+            "last_updated": now_iso,
+            "system_prompt": system_prompt,
+            "tools": tools,
+            "message_count": len(messages),
+            "messages": messages,
+        }
+        if session_name:
+            session_data["session_name"] = session_name
+
+        out_path = SESSION_DIR / f"{new_id}.json"
+        out_path.write_text(json.dumps(session_data, indent=2, ensure_ascii=False))
+
+        # Register in Hermes state DB so 'hermes sessions list' finds it
+        # AND insert all messages so 'hermes --resume' can load the conversation
+        try:
+            db_path = SESSION_DIR.parent / "state.db"
+            if db_path.exists():
+                conn = sqlite3.connect(str(db_path))
+                # NOTE: Do NOT set parent_session_id — Hermes filters out
+                # sessions with a parent that isn't a "branch" (end_reason='branched').
+                # Trimmed copies are standalone sessions.
+                conn.execute("""
+                    INSERT INTO sessions (id, source, model, system_prompt,
+                                          started_at, message_count, title)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                """, (short_id, platform, model, system_prompt,
+                      now_epoch, len(messages), title))
+
+                # Insert all messages into messages table so Hermes can resume the session
+                base_ts = now_epoch
+                for i, m in enumerate(messages):
+                    role = m.get("role", "user")
+                    content = m.get("content", "") or ""
+                    if isinstance(content, list):
+                        # Some messages have content as a list of parts
+                        content = json.dumps(content)
+                    ts = base_ts + (i * 0.001)  # micro-increment for ordering
+                    conn.execute("""
+                        INSERT INTO messages (session_id, role, content, timestamp)
+                        VALUES (?, ?, ?, ?)
+                    """, (short_id, role, str(content), ts))
+
+                conn.commit()
+                conn.close()
+        except Exception as e:
+            print(f"DB insert warning: {e}", flush=True)
+
+        self._send_json({
+            "success": True,
+            "session_id": new_id,
+            "path": str(out_path),
+        })
+
+def main():
+    server = HTTPServer(("0.0.0.0", PORT), Handler)
+    print(f"Hermes Session Manager → http://localhost:{PORT}")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nShutting down.")
+        server.shutdown()
+
+if __name__ == "__main__":
+    main()

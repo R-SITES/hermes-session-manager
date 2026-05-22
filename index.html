@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Hermes Session Manager</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="app">
+
+  <!-- LEFT PANEL: Session List -->
+  <div class="panel-left">
+    <div class="panel-header">
+      <h2>📋 Sessions</h2>
+      <span id="session-count" class="badge">--</span>
+    </div>
+    <div class="search-box">
+      <input type="text" id="search" placeholder="Search sessions..." oninput="filterSessions()">
+    </div>
+    <div class="sort-bar">
+      <span class="sort-label">Sort:</span>
+      <button class="sort-btn active desc" data-sort="date" onclick="toggleSort('date')">Date <span class="arrow">▼</span></button>
+      <button class="sort-btn" data-sort="name" onclick="toggleSort('name')">Name <span class="arrow"></span></button>
+      <button class="sort-btn" data-sort="model" onclick="toggleSort('model')">Model <span class="arrow"></span></button>
+    </div>
+    <div id="session-list" class="session-list">
+      <div class="loading">Loading sessions...</div>
+    </div>
+  </div>
+
+  <!-- RIGHT PANEL: Chat View -->
+  <div class="panel-right">
+    <div class="panel-header">
+      <h2 id="chat-title">💬 Select a session</h2>
+      <div class="header-actions">
+        <span id="message-count" class="badge hidden"></span>
+        <button id="save-btn" class="btn-save hidden" onclick="showSaveDialog()">💾 Save Trimmed</button>
+      </div>
+    </div>
+    <div id="chat-container" class="chat-container">
+      <div class="empty-state">
+        <div class="empty-icon">📂</div>
+        <p>Select a session from the left panel</p>
+        <p class="sub">Click ❌ on any message to trim it, then Save to create a new session</p>
+      </div>
+    </div>
+  </div>
+
+</div>
+
+<!-- SAVE DIALOG (hidden) -->
+<div id="save-overlay" class="overlay hidden" onclick="closeSaveDialog(event)">
+  <div class="dialog" onclick="event.stopPropagation()">
+    <h3>💾 Save as New Session</h3>
+    <p class="dialog-sub">This creates a NEW session file. The original is never touched.</p>
+    <label for="session-name">Session Name:</label>
+    <input type="text" id="session-name" placeholder="My trimmed session..." autofocus>
+    <div class="dialog-info">
+      <span id="trim-count">0 messages kept (0 removed)</span>
+    </div>
+    <div class="dialog-actions">
+      <button class="btn-cancel" onclick="closeSaveDialog()">Cancel</button>
+      <button class="btn-confirm" id="btn-confirm-save" onclick="doSave()">Save</button>
+    </div>
+  </div>
+</div>
+
+<!-- TOAST -->
+<div id="toast" class="toast hidden"></div>
+
+<script src="app.js"></script>
+</body>
+</html>
