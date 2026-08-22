@@ -140,6 +140,7 @@ function renderSessionList() {
     const size = formatSize(s.file_size || 0);
     const preview = s.preview || "";
     const nameLabel = s.session_name ? ` · ${escHtml(s.session_name)}` : "";
+    const dbOnly = s.db_only ? '<span class="sess-db-badge" title="DB-only — no JSON file">DB</span>' : "";
     // Show match count badge when FTS search is active
     const matchCount = (sr && sr[sid]) ? sr[sid] : 0;
     const matchBadge = matchCount > 0 ? `<span class="sess-match-badge">${matchCount} hits</span>` : "";
@@ -147,7 +148,7 @@ function renderSessionList() {
     return `
       <div class="session-item${active}" data-sid="${escAttr(sid)}" onclick="selectSession('${escAttr(sid)}')">
         <button class="sess-delete-btn" title="Delete session" onclick="deleteSession('${escAttr(sid)}', event)">✕</button>
-        <div class="sess-id">${escHtml(displayId)}${nameLabel}</div>
+        <div class="sess-id">${escHtml(displayId)}${nameLabel} ${dbOnly}</div>
         ${origSid ? `<div class="sess-orig">forked from ${escHtml(origSid)}</div>` : ""}
         <div class="sess-meta">
           <span class="sess-model">${escHtml(s.model || "?")}</span>
@@ -289,6 +290,7 @@ function renderMessages() {
         <span class="msg-role ${labelCls}">${label}</span>
         <div class="msg-bubble">
           <button class="trim-btn" title="Remove this message" onclick="toggleTrim(${i}, event)">✕</button>
+          <button class="trim-above-btn" title="Remove all messages above this one" onclick="trimAbove(${i}, event)">▲</button>
           <button class="trim-after-btn" title="Remove all messages below this one" onclick="trimAfter(${i}, event)">▼</button>
           ${escHtml(content)}
         </div>
@@ -314,6 +316,15 @@ function trimAfter(idx, event) {
   event.stopPropagation();
   // Trim every message AFTER this index (not including idx itself)
   for (let i = idx + 1; i < state.currentMessages.length; i++) {
+    state.trimmedIndices.add(i);
+  }
+  renderMessages();
+}
+
+function trimAbove(idx, event) {
+  event.stopPropagation();
+  // Trim every message ABOVE this index (not including idx itself)
+  for (let i = 0; i < idx; i++) {
     state.trimmedIndices.add(i);
   }
   renderMessages();

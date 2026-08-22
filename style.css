@@ -220,7 +220,18 @@ body {
   color: #000;
   padding: 1px 6px;
   border-radius: 8px;
-  font-weight: 600;
+}
+
+.session-item .sess-db-badge {
+  font-size: 10px;
+  font-weight: bold;
+  background: #8b5cf6;
+  color: #fff;
+  padding: 1px 6px;
+  border-radius: 8px;
+  margin-left: 4px;
+  vertical-align: middle;
+}
 }
 
 .session-item .sess-preview {
@@ -434,6 +445,37 @@ body {
 }
 
 .trim-after-btn:hover {
+  background: #b0881a;
+  transform: scale(1.15);
+}
+
+/* === TRIM-ABOVE (▲) BUTTON === */
+.trim-above-btn {
+  position: absolute;
+  top: -8px;
+  right: 42px;
+  width: 22px;
+  height: 22px;
+  background: #d29922;
+  color: #fff;
+  border: 2px solid var(--bg);
+  border-radius: 50%;
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+  display: none;
+  align-items: center;
+  justify-content: center;
+  line-height: 1;
+  padding: 0;
+  z-index: 1;
+}
+
+.msg-row:hover .trim-above-btn {
+  display: flex;
+}
+
+.trim-above-btn:hover {
   background: #b0881a;
   transform: scale(1.15);
 }

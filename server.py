@@ -15,8 +15,17 @@ from http.server import HTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 
 SESSION_DIR = Path(os.path.expanduser("~/.hermes/sessions"))
+DB_PATH = SESSION_DIR.parent / "state.db"
 PORT = 3015
 THIS_DIR = Path(__file__).parent.resolve()
+
+def _get_db():
+    """Connect to state.db (read-only, WAL mode safe). Returns None if unavailable."""
+    if not DB_PATH.exists():
+        return None
+    conn = sqlite3.connect(str(DB_PATH))
+    conn.row_factory = sqlite3.Row
+    return conn
 
 def _generate_session_id():
     """Generate timestamp + random hex suffix like hermes does."""
@@ -92,53 +101,137 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(b"Not found")
 
-    def _list_sessions(self):
-        """Return sorted list of session files (newest first)."""
-        files = sorted(
+    # ── Session list (merged DB + JSON) ──
+
+    def _serve_sessions(self):
+        """Return merged session list from state.db + JSON files.
+        DB is the primary source. JSON files add metadata and fill in missing sessions.
+        """
+        seen = set()  # short session IDs
+        sessions = []
+
+        # === 1. Read from state.db (primary source) ===
+        db = _get_db()
+        if db:
+            from datetime import datetime
+            try:
+                rows = db.execute("""
+                    SELECT id, source, model, title, message_count, started_at, parent_session_id
+                    FROM sessions
+                    ORDER BY started_at DESC
+                """).fetchall()
+                for row in rows:
+                    sid = row["id"]
+                    seen.add(sid)
+                    entry = {
+                        "session_id": sid,
+                        "source": "db",
+                        "model": row["model"] or "?",
+                        "message_count": row["message_count"] or 0,
+                        "session_name": row["title"] or "",
+                        "session_start": "",
+                        "last_updated": "",
+                        "file_size": 0,
+                        "preview": "",
+                        "db_only": False,
+                    }
+                    if row["started_at"]:
+                        dt = datetime.fromtimestamp(row["started_at"])
+                        entry["session_start"] = dt.isoformat()
+                    sessions.append(entry)
+            finally:
+                db.close()
+
+        # === 2. Read JSON files (enrich DB sessions + add JSON-only ones) ===
+        json_files = sorted(
             SESSION_DIR.glob("session_*.json"),
             key=lambda p: p.stat().st_mtime,
             reverse=True,
         )
-        return files
-
-    def _serve_sessions(self):
-        sessions = []
-        for f in self._list_sessions():
+        for f in json_files:
+            filename_stem = f.stem  # e.g. "session_20260519_234047_fd1a94"
+            short_id = filename_stem[len("session_"):] if filename_stem.startswith("session_") else filename_stem
             try:
                 data = json.loads(f.read_text())
-                # Extract first user message as preview
                 preview = ""
                 messages = data.get("messages", [])
                 for m in messages:
                     if m.get("role") == "user":
                         content = str(m.get("content", ""))
-                        # Take first sentence or first 120 chars
                         first_sentence = content.split(".")[0].strip()
-                        if first_sentence:
-                            preview = first_sentence[:120]
-                        else:
-                            preview = content[:120]
+                        preview = (first_sentence or content)[:120]
                         break
-                sessions.append({
-                    "session_id": f.stem,  # filename is unique (e.g. session_20260519_234047_fd1a94)
-                    "original_session_id": data.get("session_id", "") if data.get("session_id") != f.stem else "",
-                    "session_name": data.get("session_name", ""),
-                    "model": data.get("model", "unknown"),
-                    "platform": data.get("platform", "unknown"),
-                    "session_start": data.get("session_start", ""),
-                    "last_updated": data.get("last_updated", ""),
-                    "message_count": data.get("message_count", len(messages)),
-                    "file_size": f.stat().st_size,
-                    "preview": preview,
-                })
+                if short_id in seen:
+                    # Enrich existing DB entry
+                    for s in sessions:
+                        full_sid = s["session_id"]
+                        if full_sid == short_id or (full_sid.startswith("session_") and full_sid[len("session_"):] == short_id) or ("session_" + full_sid) == short_id:
+                            s["session_id"] = filename_stem  # canonical long ID
+                            s["source"] = "both"
+                            s["model"] = data.get("model", s["model"])
+                            s["session_name"] = s["session_name"] or data.get("session_name", "")
+                            s["preview"] = preview
+                            s["file_size"] = f.stat().st_size
+                            s["db_only"] = False
+                            s["original_session_id"] = data.get("session_id", "") if data.get("session_id") != filename_stem else ""
+                            js_start = data.get("session_start", "")
+                            if js_start:
+                                s["session_start"] = js_start
+                            js_updated = data.get("last_updated", "")
+                            if js_updated:
+                                s["last_updated"] = js_updated
+                            json_mc = data.get("message_count", len(messages))
+                            if json_mc > s["message_count"]:
+                                s["message_count"] = json_mc
+                            break
+                else:
+                    # JSON-only session (no DB row)
+                    seen.add(short_id)
+                    sessions.append({
+                        "session_id": filename_stem,
+                        "source": "json",
+                        "original_session_id": data.get("session_id", "") if data.get("session_id") != filename_stem else "",
+                        "session_name": data.get("session_name", ""),
+                        "model": data.get("model", "?"),
+                        "platform": data.get("platform", "?"),
+                        "session_start": data.get("session_start", ""),
+                        "last_updated": data.get("last_updated", ""),
+                        "message_count": data.get("message_count", len(messages)),
+                        "file_size": f.stat().st_size,
+                        "preview": preview,
+                        "db_only": False,
+                    })
             except Exception:
-                sessions.append({
-                    "session_id": f.stem,
-                    "model": "?",
-                    "message_count": 0,
-                    "file_size": f.stat().st_size,
-                    "error": True,
-                })
+                if short_id not in seen:
+                    seen.add(short_id)
+                    sessions.append({
+                        "session_id": filename_stem,
+                        "source": "json",
+                        "model": "?",
+                        "message_count": 0,
+                        "file_size": f.stat().st_size,
+                        "preview": "",
+                        "error": True,
+                        "db_only": False,
+                    })
+
+        # === 3. Mark DB-only sessions (no JSON file) ===
+        for s in sessions:
+            if s.get("source") == "db":
+                s["db_only"] = True
+                s["session_id"] = "session_" + s["session_id"]
+
+        # === 4. Sort: DB sessions sorted by started_at desc already,
+        #         JSON-only by file mtime (glob sort above).
+        #         Since sessions list is built DB-first then JSON, and DB
+        #         entries are already DESC, we just need to append JSON-only.
+        #         But JSON enrichments may have changed order — re-sort by
+        #         a composite key: session_start if available, else "0"
+        def _sort_key(s):
+            st = s.get("session_start", "")
+            return st if st else "0"
+        sessions.sort(key=_sort_key, reverse=True)
+
         self._send_json(sessions)
 
     def _serve_search(self, qs):
@@ -148,28 +241,23 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json({"sessions": []})
             return
 
+        db = _get_db()
+        if not db:
+            self._send_json({"sessions": []})
+            return
+
         try:
-            db_path = SESSION_DIR.parent / "state.db"
-            if not db_path.exists():
-                self._send_json({"sessions": []})
-                return
-
-            conn = sqlite3.connect(str(db_path))
-
             # Sanitize for FTS5: strip special chars, wrap phrases
             sanitized = query.replace(".", " ").replace("/", " ").replace("-", " ")
-            # Remove repeated spaces
-            import re as _re
-            sanitized = _re.sub(r"\s+", " ", sanitized).strip()
-            # Wrap each word with implicit AND
+            sanitized = re.sub(r"\s+", " ", sanitized).strip()
             terms = sanitized.split()
             if not terms:
-                conn.close()
+                db.close()
                 self._send_json({"sessions": []})
                 return
             fts_query = " AND ".join(terms)
 
-            rows = conn.execute("""
+            rows = db.execute("""
                 SELECT DISTINCT m.session_id, COUNT(*) as match_count
                 FROM messages_fts fts
                 JOIN messages m ON m.id = fts.rowid
@@ -178,13 +266,16 @@ class Handler(BaseHTTPRequestHandler):
                 ORDER BY match_count DESC
                 LIMIT 50
             """, (fts_query,)).fetchall()
-            conn.close()
+            db.close()
 
-            results = [{"session_id": row[0], "matches": row[1]} for row in rows]
+            results = [{"session_id": row["session_id"], "matches": row["match_count"]} for row in rows]
             self._send_json({"sessions": results})
 
         except Exception as e:
-            # If FTS fails (e.g. bad syntax), fall back to empty
+            try:
+                db.close()
+            except Exception:
+                pass
             self._send_json({"sessions": [], "error": str(e)})
 
     def _serve_session(self, qs):
@@ -193,31 +284,96 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json({"error": "missing id"}, 400)
             return
 
-        # Try direct match first (sid is filename stem like "session_20260519_234047_fd1a94")
+        # Normalize: strip "session_" prefix for DB lookup
+        short_id = sid[len("session_"):] if sid.startswith("session_") else sid
         fpath = SESSION_DIR / f"{sid}.json"
+
+        # Fuzzy match on JSON files
         if not fpath.exists():
-            # Fuzzy match
             for f in SESSION_DIR.glob(f"*{sid}*.json"):
                 fpath = f
                 break
-            if not fpath.exists():
-                self._send_json({"error": f"session not found: {sid}"}, 404)
-                return
 
-        try:
-            data = json.loads(fpath.read_text())
-            messages = data.get("messages", [])
+        # Load JSON metadata if available (for model, platform, etc.)
+        json_data = None
+        if fpath.exists():
+            try:
+                json_data = json.loads(fpath.read_text())
+            except Exception:
+                pass
+
+        # Always try DB first for messages — it's the live/canonical source.
+        # Resumed sessions get new messages in the DB but the JSON file stays stale.
+        db = _get_db()
+        if db:
+            try:
+                row = db.execute(
+                    "SELECT id, source, model, title, message_count, started_at FROM sessions WHERE id = ?",
+                    (short_id,)
+                ).fetchone()
+                if not row:
+                    # Fuzzy DB match
+                    row = db.execute(
+                        "SELECT id, source, model, title, message_count, started_at FROM sessions WHERE id LIKE ?",
+                        (f"%{short_id}%",)
+                    ).fetchone()
+                if row:
+                    # Read messages from DB (canonical live source)
+                    db_messages = db.execute(
+                        "SELECT role, content, timestamp FROM messages WHERE session_id = ? ORDER BY timestamp ASC",
+                        (row["id"],)
+                    ).fetchall()
+                    messages = []
+                    for m in db_messages:
+                        content = m["content"] or ""
+                        try:
+                            content = json.loads(content)
+                        except (json.JSONDecodeError, TypeError):
+                            pass
+                        messages.append({
+                            "role": m["role"],
+                            "content": content,
+                        })
+                    from datetime import datetime
+                    started = ""
+                    if row["started_at"]:
+                        started = datetime.fromtimestamp(row["started_at"]).isoformat()
+                    # Use JSON metadata where available, fall back to DB
+                    result = {
+                        "session_id": "session_" + row["id"],
+                        "model": (json_data.get("model") if json_data else None) or row["model"] or "",
+                        "platform": (json_data.get("platform") if json_data else None) or row["source"] or "cli",
+                        "session_start": (json_data.get("session_start") if json_data else None) or started,
+                        "last_updated": (json_data.get("last_updated") if json_data else None) or started,
+                        "messages": messages,
+                        "db_only": json_data is None,
+                    }
+                    db.close()
+                    self._send_json(result)
+                    return
+            except Exception as e:
+                pass
+            finally:
+                try:
+                    db.close()
+                except Exception:
+                    pass
+
+        # No DB row — fall back to JSON-only
+        if json_data:
+            messages = json_data.get("messages", [])
             result = {
-                "session_id": data.get("session_id", sid),
-                "model": data.get("model", ""),
-                "platform": data.get("platform", ""),
-                "session_start": data.get("session_start", ""),
-                "last_updated": data.get("last_updated", ""),
+                "session_id": json_data.get("session_id", sid),
+                "model": json_data.get("model", ""),
+                "platform": json_data.get("platform", ""),
+                "session_start": json_data.get("session_start", ""),
+                "last_updated": json_data.get("last_updated", ""),
                 "messages": messages,
             }
             self._send_json(result)
-        except Exception as e:
-            self._send_json({"error": str(e)}, 500)
+            return
+
+        self._send_json({"error": f"session not found: {sid}"}, 404)
 
     def _serve_session_meta(self, qs):
         """Lighter endpoint — just metadata, no messages (for initial list load)."""
@@ -247,8 +403,13 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json({"error": "missing session_id"}, 400)
             return
 
+        short_id = sid[len("session_"):] if sid.startswith("session_") else sid
+
         # Delete JSON file
         fpath = SESSION_DIR / f"{sid}.json"
+        if not fpath.exists():
+            # Try short form
+            fpath = SESSION_DIR / f"session_{short_id}.json"
         deleted_file = False
         if fpath.exists():
             fpath.unlink()
@@ -256,18 +417,20 @@ class Handler(BaseHTTPRequestHandler):
 
         # Delete from state.db
         deleted_db = False
-        try:
-            db_path = SESSION_DIR.parent / "state.db"
-            if db_path.exists():
-                short_id = sid[len("session_"):] if sid.startswith("session_") else sid
-                conn = sqlite3.connect(str(db_path))
-                conn.execute("DELETE FROM sessions WHERE id = ?", (short_id,))
-                conn.execute("DELETE FROM messages WHERE session_id = ?", (short_id,))
-                conn.commit()
-                conn.close()
+        db = _get_db()
+        if db:
+            try:
+                db.execute("DELETE FROM sessions WHERE id = ?", (short_id,))
+                db.execute("DELETE FROM messages WHERE session_id = ?", (short_id,))
+                db.commit()
+                db.close()
                 deleted_db = True
-        except Exception as e:
-            print(f"DB delete warning: {e}", flush=True)
+            except Exception as e:
+                try:
+                    db.close()
+                except Exception:
+                    pass
+                print(f"DB delete warning: {e}", flush=True)
 
         self._send_json({
             "success": True,
@@ -346,14 +509,13 @@ class Handler(BaseHTTPRequestHandler):
 
         # Register in Hermes state DB so 'hermes sessions list' finds it
         # AND insert all messages so 'hermes --resume' can load the conversation
-        try:
-            db_path = SESSION_DIR.parent / "state.db"
-            if db_path.exists():
-                conn = sqlite3.connect(str(db_path))
+        db = _get_db()
+        if db:
+            try:
                 # NOTE: Do NOT set parent_session_id — Hermes filters out
                 # sessions with a parent that isn't a "branch" (end_reason='branched').
                 # Trimmed copies are standalone sessions.
-                conn.execute("""
+                db.execute("""
                     INSERT INTO sessions (id, source, model, system_prompt,
                                           started_at, message_count, title)
                     VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -369,15 +531,21 @@ class Handler(BaseHTTPRequestHandler):
                         # Some messages have content as a list of parts
                         content = json.dumps(content)
                     ts = base_ts + (i * 0.001)  # micro-increment for ordering
-                    conn.execute("""
+                    db.execute("""
                         INSERT INTO messages (session_id, role, content, timestamp)
                         VALUES (?, ?, ?, ?)
                     """, (short_id, role, str(content), ts))
 
-                conn.commit()
-                conn.close()
-        except Exception as e:
-            print(f"DB insert warning: {e}", flush=True)
+                db.commit()
+                db.close()
+            except Exception as e:
+                try:
+                    db.close()
+                except Exception:
+                    pass
+                print(f"DB insert warning: {e}", flush=True)
+        else:
+            print("DB insert skipped: state.db not found", flush=True)
 
         self._send_json({
             "success": True,
